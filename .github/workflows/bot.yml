@@ -1,0 +1,170 @@
+"""
+Flow Paper Bot -> Alpaca (paper by default).
+
+Setup:   pip3 install alpaca-py python-dotenv
+Keys:    put them in a file named .env next to this script (see .env.example below)
+Run:     python3 bot.py            start the bot
+         python3 bot.py --flatten  cancel all orders and close all positions
+Kill:    create a file named STOP next to the script, or press Ctrl+C.
+
+.env example:
+    ALPACA_KEY=your_key
+    ALPACA_SECRET=your_secret
+    MODE=both            # both | stocks | crypto
+    TRADE_SIZE=10        # dollars per trade
+    TP_PCT=1.5           # take profit %
+    SL_PCT=0.8           # stop loss %
+    MAX_POSITIONS=5
+    MAX_DAILY_LOSS=10    # dollars; bot closes everything and stops if hit
+    POLL_SECONDS=15
+    LIVE=false           # leave false until you've paper traded for weeks
+
+NOT financial advice. The signal rule is untested and may lose money.
+"""
+import os, sys, time, logging, argparse, statistics
+from collections import deque
+from dotenv import load_dotenv
+from alpaca.trading.client import TradingClient
+from alpaca.trading.requests import MarketOrderRequest
+from alpaca.trading.enums import OrderSide, TimeInForce
+from alpaca.data.historical import StockHistoricalDataClient, CryptoHistoricalDataClient
+from alpaca.data.requests import StockLatestTradeRequest, CryptoLatestTradeRequest
+from alpaca.data.enums import DataFeed
+
+load_dotenv()
+KEY, SECRET = os.getenv("ALPACA_KEY"), os.getenv("ALPACA_SECRET")
+MODE = os.getenv("MODE", "both").lower()
+TRADE_SIZE = float(os.getenv("TRADE_SIZE", 10))
+TP = float(os.getenv("TP_PCT", 1.5)) / 100
+SL = float(os.getenv("SL_PCT", 0.8)) / 100
+MAX_POS = int(os.getenv("MAX_POSITIONS", 5))
+MAX_DAILY_LOSS = float(os.getenv("MAX_DAILY_LOSS", 10))
+POLL = int(os.getenv("POLL_SECONDS", 15))
+LIVE = os.getenv("LIVE", "false").lower() == "true"
+Z_MIN, WINDOW, MIN_HIST = 2.0, 8, 20
+STOP_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "STOP")
+
+STOCKS = ["AAPL", "MSFT", "NVDA", "AMZN", "AMD", "TSLA", "META"]
+CRYPTO = ["BTC/USD", "ETH/USD", "SOL/USD", "XRP/USD", "DOGE/USD"]
+
+logging.basicConfig(
+    level=logging.INFO, format="%(asctime)s %(message)s",
+    handlers=[logging.StreamHandler(), logging.FileHandler("trades.log")],
+)
+log = logging.info
+
+
+def norm(sym):  # positions come back as BTCUSD, data uses BTC/USD
+    return sym.replace("/", "")
+
+
+def flatten(trading):
+    log("FLATTEN: cancelling orders and closing all positions")
+    trading.cancel_orders()
+    trading.close_all_positions(cancel_orders=True)
+
+
+def zscore(h):
+    h = list(h)
+    if len(h) < MIN_HIST:
+        return 0.0
+    rets = [h[i] / h[i - 1] - 1 for i in range(1, len(h))]
+    sd = statistics.pstdev(rets)
+    if sd == 0:
+        return 0.0
+    move = h[-1] / h[-1 - WINDOW] - 1
+    return move / (sd * WINDOW ** 0.5)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--flatten", action="store_true")
+    args = ap.parse_args()
+
+    if not KEY or not SECRET:
+        sys.exit("Missing ALPACA_KEY / ALPACA_SECRET in .env")
+    trading = TradingClient(KEY, SECRET, paper=not LIVE)
+
+    if args.flatten:
+        flatten(trading)
+        return
+
+    if LIVE:
+        print("!!! LIVE MODE: this will trade REAL MONEY. !!!")
+        if input("Type I UNDERSTAND to continue: ").strip() != "I UNDERSTAND":
+            sys.exit("Cancelled.")
+    acct = trading.get_account()
+    log(f"Started in {'LIVE' if LIVE else 'PAPER'} mode · equity ${float(acct.equity):,.2f} · "
+        f"${TRADE_SIZE} per trade · TP {TP*100:.1f}% SL {SL*100:.1f}% · max {MAX_POS} positions")
+
+    stock_data = StockHistoricalDataClient(KEY, SECRET)
+    crypto_data = CryptoHistoricalDataClient(KEY, SECRET)
+    hist = {}
+
+    try:
+        while True:
+            try:
+                if os.path.exists(STOP_FILE):
+                    log("STOP file found")
+                    flatten(trading)
+                    break
+
+                acct = trading.get_account()
+                daily = float(acct.equity) - float(acct.last_equity)
+                if daily <= -MAX_DAILY_LOSS:
+                    log(f"Daily loss limit hit ({daily:+.2f}). Closing everything and stopping.")
+                    flatten(trading)
+                    break
+
+                positions = {norm(p.symbol): p for p in trading.get_all_positions()}
+
+                # exits (managed here; fractional orders can't carry broker-side stops)
+                for sym, p in list(positions.items()):
+                    r = float(p.unrealized_plpc)
+                    if r >= TP or r <= -SL:
+                        trading.close_position(sym)
+                        log(f"SELL {sym} {r*100:+.2f}% (P&L ${float(p.unrealized_pl):+.2f})")
+                        del positions[sym]
+
+                # prices
+                prices = {}
+                if MODE in ("both", "stocks") and trading.get_clock().is_open:
+                    r = stock_data.get_stock_latest_trade(
+                        StockLatestTradeRequest(symbol_or_symbols=STOCKS, feed=DataFeed.IEX))
+                    prices.update({s: t.price for s, t in r.items()})
+                if MODE in ("both", "crypto"):
+                    r = crypto_data.get_crypto_latest_trade(
+                        CryptoLatestTradeRequest(symbol_or_symbols=CRYPTO))
+                    prices.update({s: t.price for s, t in r.items()})
+
+                for s, px in prices.items():
+                    hist.setdefault(s, deque(maxlen=40)).append(float(px))
+
+                # entries
+                for s in prices:
+                    if len(positions) >= MAX_POS:
+                        break
+                    if norm(s) in positions:
+                        continue
+                    z = zscore(hist[s])
+                    if z < Z_MIN:
+                        continue
+                    grade = "A+" if z > 2.2 else "A"
+                    is_crypto = "/" in s
+                    order = MarketOrderRequest(
+                        symbol=s, notional=TRADE_SIZE, side=OrderSide.BUY,
+                        time_in_force=TimeInForce.GTC if is_crypto else TimeInForce.DAY)
+                    trading.submit_order(order)
+                    positions[norm(s)] = None
+                    log(f"BUY {s} ${TRADE_SIZE} · z={z:.1f} grade {grade} · price {prices[s]}")
+
+                log(f"tick · equity ${float(acct.equity):,.2f} · today {daily:+.2f} · open {len(positions)}")
+            except Exception as e:  # keep running through network hiccups
+                log(f"ERROR: {e}")
+            time.sleep(POLL)
+    except KeyboardInterrupt:
+        log("Stopped with Ctrl+C. Open positions are NOT closed. Run: python3 bot.py --flatten")
+
+
+if __name__ == "__main__":
+    main()
